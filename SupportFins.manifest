@@ -1,0 +1,13 @@
+{
+	"autodeskProduct": "Fusion360",
+	"type": "addin",
+	"id": "6f3c2a9e-4b1d-4e8a-9c57-2d8e1f0b7a41",
+	"author": "",
+	"description": {
+		"": "Adds triangular support fins under a face that will be printed tilted (e.g. at 45 degrees), resting on one of its edges."
+	},
+	"version": "1.0.0",
+	"runOnStartup": true,
+	"supportedOS": "windows|mac",
+	"editEnabled": true
+}
