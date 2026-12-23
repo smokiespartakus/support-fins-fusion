@@ -51,6 +51,11 @@ If the fins appear on the wrong side of the part, select the opposite face inste
 | Fin thickness | 1.2 mm | Thickness of each fin. |
 | Foot width | 12 mm | Width of the flat foot under each fin. The foot's corners are rounded with a radius of (foot width − fin thickness) / 2, so the rounding runs right up to the fin's sides and keeps the corners from lifting. Feet never extend past the ends of the edge. Set it to the fin thickness or less for no feet. |
 | Foot height | 0.6 mm | Thickness of the foot. |
+| Lattice | Off | Cuts diamond-shaped holes through each fin to save material and print time, with strut-width material between them and a solid border around the fin. The dialog shows the hole size in use. Only whole diamonds are cut. Their steep sides print without support. |
+| Automatic hole size | On | Sizes the holes so that five diamonds, twice as tall as they are wide, fit across the bottom of the fin. Untick it to set *Hole width* and *Hole height* yourself; they start from the automatic size. Only used with *Lattice*. |
+| Hole width | 5 mm | Width of each diamond hole, tip to tip. Only used when *Automatic hole size* is off. Small holes on a big fin take a long time to build, so more than 150 holes per fin is refused with a message. |
+| Hole height | 10 mm | Height of each diamond hole, tip to tip. Taller than the width gives steeper sides, which print more cleanly. Only used when *Automatic hole size* is off. |
+| Strut width | 1.5 mm | Width of the material between holes, and of the solid border around the fin. Only used with *Lattice*. |
 | Tabs per fin | 2 | Tabs connecting each fin to the part. There is always one at the top and one at the bottom; extra tabs go between. |
 | Tab length | 2 mm | How far each tab reaches from the fin to the part. This sets how far the fin stands off the part. 0 puts the fin directly against the part, without tabs. |
 | Tab width | 2 mm | Width of each tab along the face. Narrower tabs snap off more easily. |

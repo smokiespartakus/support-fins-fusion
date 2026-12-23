@@ -44,6 +44,7 @@ SHAPE_SQUARE = 'Square to the part'
 _app = None
 _ui = None
 _handlers = []
+_last_hole = (0.0, 0.0)   # lattice hole width, height from the last build (cm)
 
 # Last-used settings, so the dialog reopens with what you used before.
 # Lengths are in cm and angles in radians (Fusion's internal units).
@@ -57,6 +58,11 @@ _last = {
     'thickness': 0.12,
     'foot_w': 1.2,
     'foot_h': 0.06,
+    'lattice': False,
+    'strut': 0.15,
+    'auto_hole': True,
+    'hole_w': 0.5,
+    'hole_h': 1.0,
     'gap': 0.0,
     'tab_len': 0.2,
     'tabs': 2,
@@ -260,8 +266,134 @@ def _rounded_pad(tbm, center, l_dir, w_dir, h_dir, length, width, height,
     return pad
 
 
+HOLES_PER_ROW = 5      # diamonds across the bottom (widest) row of a fin
+MAX_HOLES = 150        # more holes than this per fin is too slow to build
+
+
+def _lattice_holes(fr, up, along_bed, a, vertical, clear, floor, strut,
+                   hole_w=None, hole_h=None):
+    """Diamond holes for a lattice fin, worked out with plain maths.
+
+    Each hole is a diamond `hole_w` wide and `hole_h` tall, standing upright
+    in the fin (tips pointing up/down and sideways), so a tall diamond has
+    steep sides that print without support. Diamonds sit in staggered rows
+    with `strut` of material between neighbours, inside the fin inset by
+    `strut` from the face side, the outer edge and the bed (or top of the
+    foot). Only whole diamonds are kept.
+
+    Without `hole_w`, the holes are made twice as tall as wide and sized so
+    exactly HOLES_PER_ROW fit in the bottom row, the widest part of the fin.
+    Every row is centred.
+
+    Returns ([centre relative to O], hole width, hole height);
+    ([], 0, 0) if none fit."""
+    p_rel = _mul(fr.w, a)
+
+    # The fin's inside as half-planes: dot(x, N) >= k.
+    limits = [(fr.n, clear + strut), (up, floor + strut)]
+    if vertical:
+        limits.append((_mul(along_bed, -1.0),
+                       strut - _dot(p_rel, along_bed)))
+    else:
+        limits.append((_mul(fr.w, -1.0), strut - a))
+
+    def row_span(y, hx, hy):
+        """Range of x (along the bed) where a whole diamond centred at
+        height y fits, or None."""
+        lo, hi = -1e9, 1e9
+        for nrm, k in limits:
+            ax, uy = _dot(along_bed, nrm), _dot(up, nrm)
+            need = k + abs(ax) * hx + abs(uy) * hy - y * uy
+            if abs(ax) < 1e-12:
+                if need > 1e-9:
+                    return None
+            elif ax > 0:
+                lo = max(lo, need / ax)
+            else:
+                hi = min(hi, need / ax)
+        return (lo, hi) if hi >= lo else None
+
+    def shape(w, h):
+        hx, hy = w / 2.0, h / 2.0
+        # Spacing so the struts between neighbouring sides are `strut` wide.
+        s = 1.0 + strut * math.hypot(hx, hy) / (2.0 * hx * hy)
+        return hx, hy, 2.0 * hx * s, hy * s    # ..., row pitch, row height
+
+    def bottom_count(w, h):
+        hx, hy, px, _ = shape(w, h)
+        span = row_span(floor + strut + hy, hx, hy)
+        return 0 if span is None else int((span[1] - span[0]) / px + 1e-9) + 1
+
+    if hole_w and hole_h:
+        w, h = hole_w, hole_h
+        if bottom_count(w, h) < 1:
+            return [], 0.0, 0.0
+    else:
+        # Widest hole (twice as tall as wide) that still fits
+        # HOLES_PER_ROW across the bottom row.
+        lo, hi = 0.01, a + _len(p_rel) + 1.0
+        if bottom_count(lo, 2.0 * lo) < HOLES_PER_ROW:
+            return [], 0.0, 0.0
+        for _ in range(50):
+            mid = (lo + hi) / 2.0
+            if bottom_count(mid, 2.0 * mid) >= HOLES_PER_ROW:
+                lo = mid
+            else:
+                hi = mid
+        w, h = lo, 2.0 * lo
+    hx, hy, px, py = shape(w, h)
+
+    holes = []
+    y0 = floor + strut + hy
+    x_mid = None
+    for j in range(1000):
+        y = y0 + j * py
+        span = row_span(y, hx, hy)
+        if span is None:
+            break
+        if x_mid is None:                   # centre the grid on the bottom row
+            n0 = int((span[1] - span[0]) / px + 1e-9) + 1
+            x_mid = (span[0] + span[1]) / 2.0 - (n0 - 1) / 2.0 * px
+        x_start = x_mid + (px / 2.0 if j % 2 else 0.0)
+        # Every grid position in this row that holds a whole diamond.
+        i0 = math.ceil((span[0] - x_start) / px - 1e-9)
+        i1 = math.floor((span[1] - x_start) / px + 1e-9)
+        for i in range(i0, i1 + 1):
+            x = x_start + i * px
+            holes.append(_add(_mul(along_bed, x), _mul(up, y)))
+    return holes, w, h
+
+
+def _lattice_cutter(tbm, fr, up, along_bed, holes, hole_w, hole_h, deep):
+    """One body holding all the diamond holes, relative to O = origin.
+    Each diamond is the overlap of two slabs along its two side directions."""
+    cutter = None
+    ax, ay = hole_w / 2.0, hole_h / 2.0
+    for c in holes:
+        side = math.hypot(ax, ay)
+        width = 2.0 * ax * ay / side            # distance between opposite sides
+        diamond = None
+        for sx in (-1.0, 1.0):
+            d = _norm(_add(_mul(along_bed, sx * ax), _mul(up, ay)))
+            slab = tbm.createBox(adsk.core.OrientedBoundingBox3D.create(
+                _pt(c), _vec(d), _vec(fr.e), 4.0 * side, deep, width))
+            if diamond is None:
+                diamond = slab
+            else:
+                tbm.booleanOperation(
+                    diamond, slab,
+                    adsk.fusion.BooleanTypes.IntersectionBooleanType)
+        if cutter is None:
+            cutter = diamond
+        else:
+            tbm.booleanOperation(cutter, diamond,
+                                 adsk.fusion.BooleanTypes.UnionBooleanType)
+    return cutter
+
+
 def _build_fins(fr, tilt, count, reach, thickness, gap, tabs, tab_len,
-                tab_size, foot_w, foot_h, placement, inset, shape):
+                tab_size, foot_w, foot_h, placement, inset, shape,
+                lattice, strut, auto_hole, hole_w, hole_h):
     """Create the fins as temporary B-Rep bodies in world coordinates.
 
     In the fin's plane we use (w, n): w runs along the face away from the
@@ -300,6 +432,34 @@ def _build_fins(fr, tilt, count, reach, thickness, gap, tabs, tab_len,
     # Length of the fin's bed side, O to Q.
     foot_len = a * cos_t if vertical else a / cos_t
     p_rel = _mul(fr.w, a)                   # P, relative to O
+    if vertical:
+        q_rel = _sub(p_rel, _mul(up, a * sin_t))
+    else:
+        q_rel = _add(p_rel, _mul(fr.n, b))
+
+    floor = foot_h if (foot_w > thickness and foot_h > 0) else 0.0
+    no_room = False
+    global _last_hole
+    _last_hole = (0.0, 0.0)
+
+    # Lattice holes are the same in every fin: work them out and build them
+    # once, relative to the fin's corner O, and copy them into each fin.
+    cutter = None
+    if lattice:
+        holes, hw, hh = _lattice_holes(
+            fr, up, along_bed, a, vertical, clear, floor, strut,
+            None if auto_hole else hole_w, None if auto_hole else hole_h)
+        if len(holes) > MAX_HOLES:
+            messages.append('Holes of that size would need {} per fin, which '
+                            'is too slow to build; the lattice was skipped. '
+                            'Use larger holes.'.format(len(holes)))
+            _last_hole = (hw, hh)
+        elif holes:
+            cutter = _lattice_cutter(tbm, fr, up, along_bed, holes,
+                                     hw, hh, thickness * 3.0)
+            _last_hole = (hw, hh)
+        else:
+            no_room = True
 
     fins = []
     for c in positions:
@@ -369,12 +529,26 @@ def _build_fins(fr, tilt, count, reach, thickness, gap, tabs, tab_len,
                     tbm.booleanOperation(
                         rect, tab, adsk.fusion.BooleanTypes.UnionBooleanType)
 
+        # Lattice last, so the steps above work on a simple fin. The holes
+        # stay clear of the tabs, feet and the part.
+        if cutter is not None:
+            holes_here = tbm.copy(cutter)
+            m = adsk.core.Matrix3D.create()
+            m.translation = _vec(o)
+            tbm.transform(holes_here, m)
+            tbm.booleanOperation(
+                rect, holes_here,
+                adsk.fusion.BooleanTypes.DifferenceBooleanType)
+
         if rect.faces.count:
             fins.append(rect)
 
     if len(fins) < len(positions):
         messages.append('{} fin(s) came out empty and were skipped.'
                         .format(len(positions) - len(fins)))
+    if no_room:
+        messages.append('The fins are too small for a lattice with that '
+                        'strut width; try thinner struts.')
     return fins, messages
 
 
@@ -397,6 +571,11 @@ def _apply(inputs):
         tab_size=inputs.itemById('tabSize').value,
         foot_w=inputs.itemById('footW').value,
         foot_h=inputs.itemById('footH').value,
+        lattice=inputs.itemById('lattice').value,
+        strut=inputs.itemById('strut').value,
+        auto_hole=inputs.itemById('autoHole').value,
+        hole_w=inputs.itemById('holeW').value,
+        hole_h=inputs.itemById('holeH').value,
         placement=inputs.itemById('placement').selectedItem.name,
         shape=inputs.itemById('shape').selectedItem.name,
         inset=inputs.itemById('inset').value,
@@ -405,6 +584,11 @@ def _apply(inputs):
     _last.update(vals, op=op)
 
     fins, messages = _build_fins(fr, **vals)
+    info = inputs.itemById('holeInfo')
+    if info:
+        info.text = ('{:.1f} x {:.1f} mm'.format(_last_hole[0] * 10.0,
+                                                 _last_hole[1] * 10.0)
+                     if _last_hole[0] > 0 else '-')
     if not fins:
         return False, messages or ['No fins could be created.']
 
@@ -530,6 +714,39 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 adsk.core.ValueInput.createByReal(_last['foot_h']))
             foot_h.tooltip = 'Thickness of the foot. A few layers is plenty.'
 
+            lat = inputs.addBoolValueInput('lattice', 'Lattice', True, '',
+                                           _last['lattice'])
+            lat.tooltip = ('Cut diamond-shaped holes through each fin to save '
+                           'material and print time, with strut-width '
+                           'material between them and a solid border.')
+            auto = inputs.addBoolValueInput('autoHole', 'Automatic hole size',
+                                            True, '', _last['auto_hole'])
+            auto.tooltip = ('Size the holes so {} diamonds, twice as tall as '
+                            'they are wide, fit across the bottom of the fin. '
+                            'Untick to set the hole width and height '
+                            'yourself.'.format(HOLES_PER_ROW))
+            hole_w = inputs.addValueInput(
+                'holeW', 'Hole width', 'mm',
+                adsk.core.ValueInput.createByReal(_last['hole_w']))
+            hole_w.tooltip = ('Width of each diamond hole, tip to tip. Small '
+                              'holes on a big fin take long to build: more '
+                              'than {} holes per fin is refused.'
+                              .format(MAX_HOLES))
+            hole_h = inputs.addValueInput(
+                'holeH', 'Hole height', 'mm',
+                adsk.core.ValueInput.createByReal(_last['hole_h']))
+            hole_h.tooltip = ('Height of each diamond hole, tip to tip. '
+                              'Taller than the width gives steeper sides, '
+                              'which print more cleanly.')
+            info = inputs.addTextBoxCommandInput(
+                'holeInfo', 'Hole size', '-', 1, True)
+            info.isFullWidth = False
+            strut = inputs.addValueInput(
+                'strut', 'Strut width', 'mm',
+                adsk.core.ValueInput.createByReal(_last['strut']))
+            strut.tooltip = ('Width of the material between holes, and of the '
+                             'solid border around the fin.')
+
             tabs = inputs.addIntegerSpinnerCommandInput(
                 'tabs', 'Tabs per fin', 2, 20, 1, max(2, _last['tabs']))
             tabs.tooltip = ('Small bridges that hold each fin to the part. '
@@ -610,6 +827,13 @@ class ValidateHandler(adsk.core.ValidateInputsEventHandler):
             for vid in ('gap', 'tabLen', 'footW', 'footH', 'inset'):
                 v = inputs.itemById(vid)
                 ok = ok and v.isValidExpression and v.value >= 0
+            if ok and inputs.itemById('lattice').value:
+                vids = ['strut']
+                if not inputs.itemById('autoHole').value:
+                    vids += ['holeW', 'holeH']
+                for vid in vids:
+                    v = inputs.itemById(vid)
+                    ok = ok and v.isValidExpression and v.value > 0
             tab_size = inputs.itemById('tabSize')
             if ok and inputs.itemById('tabLen').value > 0:
                 ok = tab_size.isValidExpression and tab_size.value > 0
@@ -626,6 +850,11 @@ class InputChangedHandler(adsk.core.InputChangedEventHandler):
             if args.input.id == 'face' and \
                     inputs.itemById('face').selectionCount == 1:
                 inputs.itemById('edge').hasFocus = True
+            # Turning automatic hole size off starts from the size it used.
+            if args.input.id == 'autoHole' and \
+                    not inputs.itemById('autoHole').value and _last_hole[0] > 0:
+                inputs.itemById('holeW').value = _last_hole[0]
+                inputs.itemById('holeH').value = _last_hole[1]
             _update_tab_inputs(inputs)
         except Exception:
             pass
@@ -641,6 +870,13 @@ def _update_tab_inputs(inputs):
         inputs.itemById('tabSize').isEnabled = has_tabs
         inputs.itemById('inset').isEnabled = (
             inputs.itemById('placement').selectedItem.name == PLACE_ENDS)
+        has_lattice = inputs.itemById('lattice').value
+        inputs.itemById('holeInfo').isVisible = has_lattice
+        inputs.itemById('autoHole').isEnabled = has_lattice
+        manual = has_lattice and not inputs.itemById('autoHole').value
+        inputs.itemById('holeW').isEnabled = manual
+        inputs.itemById('holeH').isEnabled = manual
+        inputs.itemById('strut').isEnabled = has_lattice
     except Exception:
         pass
 
